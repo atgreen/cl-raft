@@ -120,9 +120,9 @@ quorum immediately, the cluster could stall waiting on a member that has nothing
 
 A **learner** solves this. It receives the replicated log exactly like any other
 follower, but it does not count toward quorum, never votes, and never campaigns
-(`raft-tick` skips the election clock unless `self-role` is `:voter`,
-core.lisp:1378). So the cluster streams history to it with no effect on
-availability. When the learner has caught up, it is **promoted** to voter.
+(`raft-tick` skips the election clock unless the node is a `:voter` in the
+newest membership in its log; see `raft-quorum-self-role`). So the cluster
+streams history to it with no effect on availability. When the learner has caught up, it is **promoted** to voter.
 
 ```
    join as learner        catch up via            promote to voter
@@ -143,9 +143,25 @@ a genuinely committed learner. Membership itself is replicated as an ordinary lo
 entry (a `(:raft-config …)` command), so every member learns the new roster the
 same way it learns any other committed command.
 
+Two moments matter for a config entry. **Quorum counting** follows the newest
+`:raft-config` entry in a node's log, applied or not (`raft-quorum-voters`, the
+dissertation's §4.1 rule): who campaigns, whom a candidate asks, whose votes and
+acknowledgements count toward elections, commits, ReadIndex and CheckQuorum.
+**Everything else** waits until the entry is applied (`raft-adopt-config`): roles,
+addresses, promotion intents, and a removed member standing down. Counting by
+the newest entry keeps the cluster live in the window after a change commits but
+before every member applies it. Suppose the leader of a two-voter cluster commits
+a learner's promotion and then crashes before its next heartbeat. The survivors
+hold the entry without knowing it committed. Counting only what they had applied,
+the surviving voter would need the crashed leader's vote, and no leader could be
+elected (cl-raft#6). Because each change adds or removes one member, a majority
+of the old membership always overlaps a majority of the new, so members counting
+by different entries cannot both win the same term.
+
 Two related bookkeeping sets round this out: **pending members**
-(`pending-members`) are nodes being added but not yet counted for quorum because
-the config entry hasn't committed; **departing members** (`departing-members`)
+(`pending-members`) are nodes being added, which the leader replicates to from
+the moment it proposes the change (they count for quorum once the config entry
+is in its log); **departing members** (`departing-members`)
 are nodes a committed config just removed, which the leader keeps updating until
 they apply the change and learn they're out, so they stop disrupting the new
 quorum.
