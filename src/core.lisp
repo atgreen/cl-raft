@@ -250,6 +250,37 @@ is a borrowed sequence; retain only entries after INDEX. Caller holds the node l
     (loop for i from start below end do (setf (aref log i) nil))
     (setf (fill-pointer log) start)))
 
+(defun raft-learn-stored-addresses (node entries)
+  "Add to NODE's address and API-URL books the members that any :RAFT-CONFIG
+   entry in ENTRIES names and the books lack, then call ON-CONFIGURED if a new
+   address was added, so the transport can open its link.
+
+   The entries need not be committed.  Quorums already count the newest membership
+   in the log (RAFT-QUORUM-VOTERS), so a member must be able to reach the peers it
+   counts before applying the entry that names them: a new leader whose log admits
+   a voter it has not applied must replicate to it, and a member that has just
+   installed a snapshot, which replaces the books, must still know its peers until
+   it applies the entry that follows.  Only missing members are added; an address
+   that changes still changes when its entry is applied (RAFT-ADOPT-CONFIG), so an
+   entry that is later truncated cannot redirect a known member."
+  (let ((added nil))
+    (dolist (entry entries)
+      (let ((command (raft-entry-command entry)))
+        (when (and (consp command) (eq :raft-config (car command)))
+          (dolist (a (getf (cdr command) :addresses))
+            (unless (nth-value 1 (gethash (car a) (raft-node-peer-addresses node)))
+              (setf (gethash (car a) (raft-node-peer-addresses node)) (cdr a)
+                    added t)))
+          (dolist (a (getf (cdr command) :api-urls))
+            (when (and (cdr a) (not (nth-value 1 (gethash (car a) (raft-node-api-urls node)))))
+              (setf (gethash (car a) (raft-node-api-urls node)) (cdr a)))))))
+    (when (and added (raft-node-on-configured node))
+      (funcall (raft-node-on-configured node) node))))
+
+(defun raft-learn-log-addresses (node)
+  "RAFT-LEARN-STORED-ADDRESSES for every entry in NODE's log."
+  (raft-learn-stored-addresses node (coerce (raft-node-log node) 'list)))
+
 (defun raft-log-append (node entry)
   "Persist ENTRY before publishing it in NODE's log."
   (setf (raft-entry-index entry) (1+ (raft-last-log-index node)))
@@ -260,6 +291,7 @@ is a borrowed sequence; retain only entries after INDEX. Caller holds the node l
     (raft-storage-save-commit-index (raft-node-storage node) (raft-node-commit-index node)))
   (raft-storage-append-entry (raft-node-storage node) entry)
   (vector-push-extend entry (raft-node-log node))
+  (raft-learn-stored-addresses node (list entry))
   entry)
 
 (defun raft-log-append-entries (node entries)
@@ -273,7 +305,8 @@ Equivalent to RAFT-LOG-APPEND on each entry, but storage may sync once."
                 entries)
       (raft-storage-save-commit-index (raft-node-storage node) (raft-node-commit-index node)))
     (raft-storage-append-entries (raft-node-storage node) entries)
-    (dolist (entry entries) (vector-push-extend entry (raft-node-log node))))
+    (dolist (entry entries) (vector-push-extend entry (raft-node-log node)))
+    (raft-learn-stored-addresses node entries))
   entries)
 
 ;;; ---------------------------------------------------------------------------
@@ -311,7 +344,9 @@ Equivalent to RAFT-LOG-APPEND on each entry, but storage may sync once."
     (raft-adopt-config node (getf (cddr state) :members)
                            (getf (cddr state) :addresses)
                            (getf (cddr state) :api-urls)
-                           (getf (cddr state) :promotions))))
+                           (getf (cddr state) :promotions))
+    ;; The books were just replaced; entries after the boundary still name peers.
+    (raft-learn-log-addresses node)))
 
 (defun raft-publish-snapshot (node index term state entries)
   "Publish an already durable snapshot. Restore callbacks must support retries."
