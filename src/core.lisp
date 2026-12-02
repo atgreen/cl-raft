@@ -1106,6 +1106,13 @@ following leadership changes; old peers without applied receipts cannot qualify.
               (setf (gethash add (raft-node-pending-members node)) role
                     (gethash add (raft-node-next-index node)) (1+ (raft-last-log-index node))
                     (gethash add (raft-node-match-index node)) 0)
+              ;; A voter or witness counts for quorum once the entry is in our log,
+              ;; CheckQuorum included.  It has not been sent anything yet, so count
+              ;; it as heard for the period under way; otherwise a period ending
+              ;; before its first reply leaves a lone leader below quorum, and it
+              ;; steps down with nobody able to elect it again.  It must answer
+              ;; within the next full period, like any member.
+              (setf (gethash add (raft-node-recent-active node)) t)
               (when (raft-node-on-configured node)
                 (funcall (raft-node-on-configured node) node)))
          (remove (setf members (remove remove members :key #'car :test #'equal))))
