@@ -148,3 +148,24 @@ in between are not in the log, and looking for a newer membership skips them."
     (store-config-entry node 1 '(("a" . :voter) ("b" . :voter) ("c" . :voter)))
     (is (= 6 (cl-raft::raft-last-log-index node)))
     (is (equal '("a" "b" "c") (sorted-voters node)))))
+
+(test a-lone-leader-adding-a-member-keeps-quorum-until-it-can-answer
+  "A member counts for CheckQuorum from the moment its admission is in the
+leader's log.  A lone leader that admits one just before a CheckQuorum period
+ends stays leader, and steps down only if the member stays silent through the
+next full period."
+  (let ((node (cl-raft:make-raft-node :id "a" :peers nil :timeout-fn (lambda () 10)
+                                      :send-fn (lambda (to msg) (declare (ignore to msg))))))
+    (cl-raft:raft-configure node '(("a" . :voter)))
+    (cl-raft:raft-reset-election-timer node)
+    (loop repeat 30 until (cl-raft:raft-leader-p node) do (cl-raft:raft-tick node))
+    (is (cl-raft:raft-leader-p node))
+    (setf (cl-raft::raft-node-check-quorum-elapsed node)
+          (1- (cl-raft::raft-node-election-timeout node)))
+    (is (integerp (cl-raft:raft-propose-config node :add "w" :role :witness :address '("h" 1))))
+    (is (equal '("a" "w") (sort (copy-list (cl-raft::raft-quorum-voters node)) #'string<)))
+    (cl-raft:raft-tick node)
+    (is (zerop (cl-raft::raft-node-check-quorum-elapsed node)) "a CheckQuorum period ended")
+    (is (cl-raft:raft-leader-p node) "the new member counts as heard for the period under way")
+    (loop repeat (cl-raft::raft-node-election-timeout node) do (cl-raft:raft-tick node))
+    (is (not (cl-raft:raft-leader-p node)) "but a member that never answers still counts against it")))
