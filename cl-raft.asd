@@ -18,7 +18,8 @@
                 :components ((:file "package") (:file "core-test")
                              (:file "persistence-test")
                              (:file "wal-hardening-test")
-                             (:file "availability-test"))))
+                             (:file "availability-test")
+                             (:file "membership-test"))))
   :perform (test-op (operation component)
              (declare (ignore operation component))
              (unless (uiop:symbol-call :fiveam :run!

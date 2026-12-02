@@ -60,8 +60,10 @@
   ;; membership (podster-c2d.6). ROLES maps member-id -> :voter | :witness |
   ;; :learner; PEERS stays the quorum+replication set (voters+witnesses, so the
   ;; proven quorum/commit paths are unchanged for an all-voter cluster).
-  ;; PENDING-MEMBERS are being added: replicated to, but not counted for quorum
-  ;; until the config entry commits. A witness votes and counts for quorum but
+  ;; PENDING-MEMBERS are being added: replicated to from the moment the leader
+  ;; proposes the change. Quorums count the newest membership in the log
+  ;; (RAFT-QUORUM-VOTERS), so they count once the config entry is appended;
+  ;; ROLES and PEERS change when it is applied. A witness votes and counts for quorum but
   ;; never starts an election; a learner neither votes-weight nor leads.
   (roles (make-hash-table :test 'equal))
   ;; Committed intent for learners that requested eventual voter membership.
@@ -419,10 +421,58 @@ an atomic replacement, including its log-tail policy, before calling this helper
   (raft-publish-snapshot node index term state #())
   t)
 
+(defun raft-unapplied-config (node)
+  "The members alist of the newest :RAFT-CONFIG entry in NODE's log that it has
+   not applied yet, or NIL when there is none.  Entries a snapshot covers are not
+   in the log; their membership comes with the snapshot."
+  (loop for index downfrom (raft-last-log-index node)
+          above (max (raft-node-last-applied node) (raft-node-snapshot-index node))
+        for command = (raft-entry-command (raft-log-entry node index))
+        when (and (consp command) (eq :raft-config (car command)))
+          return (getf (cdr command) :members)))
+
+(defun raft-quorum-voters (node)
+  "The members whose votes and acknowledgements count toward a quorum: voters and
+   witnesses, including this node when it is one.
+
+   They come from the newest membership in NODE's log, applied or not (Raft
+   dissertation §4.1).  Every other effect of a membership change -- roles,
+   addresses, promotion intents, a removed member standing down -- still waits
+   until the entry is applied.  Counting by the newest entry matters in the window
+   after a change commits and before every member applies it: if the leader stops
+   then, the survivors only know the old membership from what they have applied,
+   and may be unable to form a quorum of it even though the committed membership
+   has enough live voters (cl-raft#6).  Because a change adds or removes one
+   member at a time, a majority of the old membership and one of the new always
+   overlap, so members counting by different entries cannot both win a term."
+  (let ((members (raft-unapplied-config node)))
+    (if members
+        (loop for (id . role) in members
+              when (member role '(:voter :witness)) collect id)
+        (append (when (member (raft-node-self-role node) '(:voter :witness))
+                  (list (raft-node-id node)))
+                (copy-list (raft-node-peers node))))))
+
+(defun raft-quorum-peers (node)
+  "RAFT-QUORUM-VOTERS other than NODE itself."
+  (remove (raft-node-id node) (raft-quorum-voters node) :test #'equal))
+
+(defun raft-quorum-self-role (node)
+  "NODE's own role in the newest membership in its log (see RAFT-QUORUM-VOTERS):
+   a learner whose promotion it has stored but not applied is already a voter."
+  (let ((members (raft-unapplied-config node)))
+    (if members
+        (cdr (assoc (raft-node-id node) members :test #'equal))
+        (raft-node-self-role node))))
+
+(defun raft-quorum-p (node predicate &optional (voters (raft-quorum-voters node)))
+  "True when PREDICATE holds for a strict majority of VOTERS, by default
+   RAFT-QUORUM-VOTERS.  A caller that checks many indexes passes VOTERS once."
+  (> (* 2 (count-if predicate voters)) (length voters)))
+
 (defun raft-majority (node)
-  "The quorum size: a strict majority of the cluster, floor(N/2)+1 for N = this
-   node plus its peers."
-  (1+ (floor (1+ (length (raft-node-peers node))) 2)))  ; floor((N+1)/2)+ -> strict majority of N
+  "The quorum size: a strict majority of RAFT-QUORUM-VOTERS, floor(N/2)+1."
+  (1+ (floor (length (raft-quorum-voters node)) 2)))
 
 (defun raft-cluster-size (node)
   "The cluster size: this node plus its peers."
@@ -434,10 +484,12 @@ an atomic replacement, including its log-tail policy, before calling this helper
   (gethash id (raft-node-roles node) :voter))
 
 (defun raft-replicate-ids (node)
-  "Everyone the leader replicates to: quorum peers, members being added, and
-   members being removed (until they apply the config and learn they are out)."
+  "Everyone the leader replicates to: peers, members the newest membership in the
+   log counts for quorum, learners, members being added, and members being
+   removed (until they apply the config and learn they are out)."
   (remove-duplicates
    (append (raft-node-peers node)
+           (raft-quorum-peers node)
            (loop for id being the hash-keys of (raft-node-roles node) using (hash-value role)
                  when (and (eq role :learner) (not (equal id (raft-node-id node)))) collect id)
            (loop for id being the hash-keys of (raft-node-pending-members node) collect id)
@@ -522,6 +574,11 @@ an atomic replacement, including its log-tail policy, before calling this helper
   (dolist (peer (raft-node-peers node))
     (raft-send node peer (funcall message-fn peer))))
 
+(defun raft-broadcast-to-quorum (node message)
+  "Send MESSAGE to every member whose vote counts (RAFT-QUORUM-PEERS)."
+  (dolist (peer (raft-quorum-peers node))
+    (raft-send node peer message)))
+
 (defun raft-begin-pre-election (node &optional standing-in)
   "Pre-Vote (Raft dissertation §9.6): without touching term, role, or vote, ask
    peers whether this node could win at the next term. Reset the election timer,
@@ -531,22 +588,23 @@ an atomic replacement, including its log-tail policy, before calling this helper
    (it is behind, or a healthy leader still rules) cannot depose the leader
    (podster-8r7). Only a voter campaigns on its own timer; STANDING-IN lets a
    witness campaign once, to hand over its log (see RAFT-WITNESS-SHOULD-STAND-IN-P)."
-  (when (or (eq (raft-node-self-role node) :voter)
-            (and standing-in (eq (raft-node-self-role node) :witness)))
+  (when (let ((role (raft-quorum-self-role node)))
+          (or (eq role :voter) (and standing-in (eq role :witness))))
     (setf (raft-node-pre-vote-term node) (1+ (raft-node-current-term node)))
     (clrhash (raft-node-pre-votes node))
     (setf (gethash (raft-node-id node) (raft-node-pre-votes node)) t)
     (raft-reset-election-timer node)
-    (if (>= (hash-table-count (raft-node-pre-votes node)) (raft-majority node))
+    (if (raft-pre-vote-quorum-p node)
         (raft-become-candidate node)
-        (raft-broadcast node
-                        (lambda (peer)
-                          (declare (ignore peer))
-                          (list :type :pre-vote
-                                :term (raft-node-pre-vote-term node)
-                                :from (raft-node-id node)
-                                :last-log-index (raft-last-log-index node)
-                                :last-log-term (raft-last-log-term node)))))))
+        (raft-broadcast-to-quorum node
+                                  (list :type :pre-vote
+                                        :term (raft-node-pre-vote-term node)
+                                        :from (raft-node-id node)
+                                        :last-log-index (raft-last-log-index node)
+                                        :last-log-term (raft-last-log-term node))))))
+
+(defun raft-pre-vote-quorum-p (node)
+  (raft-quorum-p node (lambda (id) (gethash id (raft-node-pre-votes node)))))
 
 (defun raft-become-candidate (node &optional transfer)
   "Start an election: advance to the next term as a candidate, vote for self,
@@ -560,15 +618,13 @@ an atomic replacement, including its log-tail policy, before calling this helper
   (clrhash (raft-node-votes node))
   (setf (gethash (raft-node-id node) (raft-node-votes node)) t)
   (raft-reset-election-timer node)
-  (raft-broadcast node
-                  (lambda (peer)
-                    (declare (ignore peer))
-                    (list :type :request-vote
-                          :term (raft-node-current-term node)
-                          :from (raft-node-id node)
-                          :last-log-index (raft-last-log-index node)
-                          :last-log-term (raft-last-log-term node)
-                          :leader-transfer (and transfer t))))
+  (raft-broadcast-to-quorum node
+                            (list :type :request-vote
+                                  :term (raft-node-current-term node)
+                                  :from (raft-node-id node)
+                                  :last-log-index (raft-last-log-index node)
+                                  :last-log-term (raft-last-log-term node)
+                                  :leader-transfer (and transfer t)))
   ;; A single-node cluster wins immediately.
   (raft-maybe-become-leader node))
 
@@ -576,7 +632,7 @@ an atomic replacement, including its log-tail policy, before calling this helper
   "Promote NODE to leader when it is still a candidate and has collected a quorum
    of votes; otherwise a no-op."
   (when (and (eq (raft-node-role node) :candidate)
-             (>= (hash-table-count (raft-node-votes node)) (raft-majority node)))
+             (raft-quorum-p node (lambda (id) (gethash id (raft-node-votes node)))))
     (raft-become-leader node)))
 
 (defun raft-become-leader (node)
@@ -712,13 +768,16 @@ node is a witness and PEER needs a snapshot, which a witness cannot provide."
 (defun raft-advance-commit (node)
   "Leader: advance commit-index to the highest N replicated on a majority whose
    entry is from the current term (Raft §5.4.2)."
-  (loop for n from (raft-last-log-index node) downto (1+ (raft-node-commit-index node))
-        when (and (= (raft-log-term node n) (raft-node-current-term node))
-                  (>= (1+ (loop for peer in (raft-node-peers node)
-                                count (>= (gethash peer (raft-node-match-index node) 0) n)))
-                      (raft-majority node)))
-          do (raft-set-commit-index node n)
-             (return)))
+  (let ((self (raft-node-id node))
+        (voters (raft-quorum-voters node)))
+    (loop for n from (raft-last-log-index node) downto (1+ (raft-node-commit-index node))
+          when (and (= (raft-log-term node n) (raft-node-current-term node))
+                    (raft-quorum-p node (lambda (id)
+                                          (or (equal id self)
+                                              (>= (gethash id (raft-node-match-index node) 0) n)))
+                                   voters))
+            do (raft-set-commit-index node n)
+               (return))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Apply committed entries to the state machine.
@@ -865,9 +924,10 @@ node is a witness and PEER needs a snapshot, which a witness cannot provide."
        t))))
 
 (defun raft-read-confirmed-p (node seq)
-  (>= (1+ (loop for peer in (raft-node-peers node)
-                count (>= (gethash peer (raft-node-read-acks node) 0) seq)))
-      (raft-majority node)))
+  (let ((self (raft-node-id node)))
+    (raft-quorum-p node (lambda (id)
+                          (or (equal id self)
+                              (>= (gethash id (raft-node-read-acks node) 0) seq))))))
 
 (defun raft-process-reads (node)
   "Serve queued reads, in order, whose leadership round a quorum has confirmed
@@ -934,7 +994,8 @@ node is a witness and PEER needs a snapshot, which a witness cannot provide."
     (raft-become-candidate node t)))
 
 ;;; ---------------------------------------------------------------------------
-;;; Membership change (single-member, effective on commit).
+;;; Membership change (single-member). Quorums count the newest membership in
+;;; the log (RAFT-QUORUM-VOTERS); every other effect waits until it is applied.
 
 (defun raft-validate-promotion-intents (members promotions)
   "Promotion metadata must name distinct committed learners and request voters."
@@ -1006,8 +1067,9 @@ following leadership changes; old peers without applied receipts cannot qualify.
   "Leader-only single-member change. ADD = a member id to add with ROLE (:voter
    or :witness) and ADDRESS = its (host port) so every member can reach it;
    REMOVE = a member id to drop (not self). Only one change may be in flight. The
-   new member is replicated to immediately but is not counted for quorum until
-   the config entry commits (effective-on-commit). Returns (values index t) when
+   new member is replicated to immediately, and counts for quorum as soon as the
+   config entry is in the leader's log (RAFT-QUORUM-VOTERS); its role and address
+   are adopted when the entry is applied. Returns (values index t) when
    the change is proposed, else (values nil reason)."
   (unless (or (null promotion-role) (and add (eq role :learner) (eq promotion-role :voter)))
     (error "Promotion intent requires adding a learner with voter intent"))
@@ -1170,7 +1232,7 @@ following leadership changes; old peers without applied receipts cannot qualify.
              (getf msg :granted)
              (not (eq (raft-node-role node) :leader)))
     (setf (gethash (getf msg :from) (raft-node-pre-votes node)) t)
-    (when (>= (hash-table-count (raft-node-pre-votes node)) (raft-majority node))
+    (when (raft-pre-vote-quorum-p node)
       (raft-become-candidate node))))
 
 (defun raft-replication-capacity-index (node prev-index entries)
@@ -1450,7 +1512,9 @@ free a prefix the leader has already moved past."
     (case (raft-node-role node)
       ((:follower :candidate)
        (incf (raft-node-leader-contact-elapsed node))   ; time since a leader heartbeat (Pre-Vote)
-       (when (eq (raft-node-self-role node) :voter)
+       ;; The role that counts is the one in the newest membership in the log,
+       ;; so a learner whose promotion is stored but not yet applied campaigns.
+       (when (eq (raft-quorum-self-role node) :voter)
          (when (>= (incf (raft-node-election-elapsed node)) (raft-node-election-timeout node))
            (raft-begin-pre-election node))))
       (:leader
@@ -1473,11 +1537,13 @@ free a prefix the leader has already moved past."
   "Leader: step down unless a quorum (counting self) answered during the period
    just ended, then start a fresh period. Without this, a leader cut off from the
    majority keeps the role indefinitely and its clients' requests hang."
-  (let ((active (1+ (loop for peer in (raft-node-peers node)
-                          count (gethash peer (raft-node-recent-active node))))))
+  (let* ((self (raft-node-id node))
+         (quorum (raft-quorum-p node (lambda (id)
+                                       (or (equal id self)
+                                           (gethash id (raft-node-recent-active node)))))))
     (clrhash (raft-node-recent-active node))
     (setf (raft-node-check-quorum-elapsed node) 0)
-    (when (< active (raft-majority node))
+    (unless quorum
       (raft-become-follower node (raft-node-current-term node)))))
 
 (defun raft-leader-p (node)
