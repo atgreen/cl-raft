@@ -559,11 +559,15 @@ both streams: its durable outcome is uncertain and requires recovery before use.
            (let ((v (raft-node-log node)))
              (setf (fill-pointer v) 0)
              (dolist (entry (raft-recovered-entries recovered)) (vector-push-extend entry v)))
+           ;; Restoring the snapshot replaced the address books; the recovered
+           ;; tail's membership entries still name the peers quorums count.
+           (raft-learn-log-addresses node)
            (setf (raft-node-storage node) storage
                  (raft-node-commit-index node) (raft-recovered-commit-index recovered))
            ;; Proven committed entries, including membership, must be restored
            ;; before campaigning or accepting traffic. Uncommitted entries stay
-           ;; in the log without changing application or quorum state.
+           ;; in the log without changing application state; a membership entry
+           ;; among them already decides quorums (RAFT-QUORUM-VOTERS).
            (raft-apply-committed node)
            (setf completed t)
            node)

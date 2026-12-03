@@ -169,3 +169,90 @@ next full period."
     (is (cl-raft:raft-leader-p node) "the new member counts as heard for the period under way")
     (loop repeat (cl-raft::raft-node-election-timeout node) do (cl-raft:raft-tick node))
     (is (not (cl-raft:raft-leader-p node)) "but a member that never answers still counts against it")))
+;;; Addresses come with a stored membership entry, before it is applied.
+
+(defun address-test-follower (&optional (id "b"))
+  "Follower ID of voters a and b, with an address book, counting its
+   ON-CONFIGURED calls.  Returns the node, its sent messages and the count."
+  (multiple-value-bind (node sent) (follower-with-members id '(("a" . :voter) ("b" . :voter)))
+    (let ((calls (list 0)))
+      (setf (gethash "a" (cl-raft::raft-node-peer-addresses node)) '("h" 1)
+            (gethash "b" (cl-raft::raft-node-peer-addresses node)) '("h" 2)
+            (cl-raft::raft-node-on-configured node) (lambda (n) (declare (ignore n)) (incf (car calls))))
+      (values node sent calls))))
+
+(defparameter +admit-d+
+  '(:raft-config :members (("a" . :voter) ("b" . :voter) ("d" . :voter))
+    :addresses (("a" "elsewhere" 9) ("b" "h" 2) ("d" "h" 4))
+    :api-urls (("d" . "https://d"))))
+
+(test a-stored-membership-entry-teaches-new-addresses-before-it-is-applied
+  "A follower that stores an entry admitting d can reach d at once.  An address
+it already has changes only when the entry is applied."
+  (multiple-value-bind (node sent calls) (address-test-follower)
+    (declare (ignore sent))
+    (cl-raft::raft-handle-append-entries
+     node (list :term 1 :from "a" :prev-log-index 0 :prev-log-term 0 :leader-commit 0
+                :entries (list (cl-raft::make-raft-entry :index 1 :term 1 :command +admit-d+))))
+    (is (= 1 (cl-raft::raft-last-log-index node)))
+    (is (zerop (cl-raft::raft-node-last-applied node)))
+    (is (equal '("h" 4) (gethash "d" (cl-raft::raft-node-peer-addresses node))))
+    (is (equal "https://d" (gethash "d" (cl-raft::raft-node-api-urls node))))
+    (is (equal '("h" 1) (gethash "a" (cl-raft::raft-node-peer-addresses node))) "a's address is kept")
+    (is (null (gethash "d" (cl-raft::raft-node-roles node))) "d's role waits for apply")
+    (is (= 1 (car calls)) "the transport is told once, to open d's link")
+    (cl-raft::raft-handle-append-entries
+     node (list :term 1 :from "a" :prev-log-index 1 :prev-log-term 1 :leader-commit 0 :entries nil))
+    (is (= 1 (car calls)) "and not again for addresses it knows")))
+
+(test a-new-leader-replicates-to-a-voter-it-knows-only-from-its-log
+  "A transport reaches only members in the address book, as gr8s's links do."
+  (multiple-value-bind (node sent) (address-test-follower)
+    (let ((send (cl-raft::raft-node-send-fn node)))
+      (setf (cl-raft::raft-node-send-fn node)
+            (lambda (to msg)
+              (when (nth-value 1 (gethash to (cl-raft::raft-node-peer-addresses node)))
+                (funcall send to msg)))))
+    (cl-raft::raft-log-append node (cl-raft::make-raft-entry :term 1 :command +admit-d+))
+    (cl-raft::raft-become-candidate node)
+    (cl-raft::raft-handle-request-vote-reply
+     node (list :type :request-vote-reply :term (cl-raft::raft-node-current-term node)
+                :from "a" :granted t))
+    (is (eq :leader (cl-raft::raft-node-role node)))
+    (is (find-if (lambda (m) (and (equal "d" (car m)) (eq :append-entries (getf (cdr m) :type))))
+                 (car sent))
+        "it sends d an append")))
+
+(test a-snapshot-restore-keeps-addresses-named-by-later-entries
+  "Restoring a snapshot replaces the address books; membership entries after the
+boundary still name peers."
+  (multiple-value-bind (node) (address-test-follower)
+    (setf (gethash "x" (cl-raft::raft-node-peer-addresses node)) '("h" 99))
+    (cl-raft::raft-log-append node (cl-raft::make-raft-entry :term 1 :command +admit-d+))
+    (let* ((source (follower-with-members "a" '(("a" . :voter) ("b" . :voter))))
+           (state (progn (setf (gethash "a" (cl-raft::raft-node-peer-addresses source)) '("h" 1))
+                         (cl-raft::raft-capture-snapshot source nil 0))))
+      (cl-raft::raft-restore-snapshot-contents node state))
+    (is (equal '("h" 1) (gethash "a" (cl-raft::raft-node-peer-addresses node))))
+    (is (equal '("h" 4) (gethash "d" (cl-raft::raft-node-peer-addresses node))))
+    (is (null (nth-value 1 (gethash "x" (cl-raft::raft-node-peer-addresses node))))
+        "the snapshot's book replaced the old one")))
+
+(test recovery-learns-addresses-from-an-uncommitted-membership-entry
+  (with-raft-temp-dir (path)
+    (let ((node (make-standalone-node :storage (cl-raft:open-file-raft-storage path)))
+          (recovered (make-standalone-node)))
+      (unwind-protect
+           (progn
+             (cl-raft:raft-configure node '(("n1" . :voter)))
+             (cl-raft::raft-log-append
+              node (cl-raft::make-raft-entry
+                    :term 1 :command '(:raft-config :members (("n1" . :voter) ("d" . :voter))
+                                       :addresses (("n1" "h" 1) ("d" "h" 4)))))
+             (cl-raft::close-file-raft-storage (cl-raft::raft-node-storage node))
+             (cl-raft:recover-raft-node recovered path)
+             (is (zerop (cl-raft::raft-node-commit-index recovered)))
+             (is (equal '("h" 4) (gethash "d" (cl-raft::raft-node-peer-addresses recovered))))
+             (is (null (gethash "d" (cl-raft::raft-node-roles recovered)))))
+        (when (cl-raft::raft-node-storage recovered)
+          (cl-raft::close-file-raft-storage (cl-raft::raft-node-storage recovered)))))))
